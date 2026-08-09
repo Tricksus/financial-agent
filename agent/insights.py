@@ -70,6 +70,13 @@ def recurring(df, min_occurrences=2, spread=0.2):
         # Разброс сумм: у подписки он почти нулевой, у случайных покупок большой.
         if float(amounts.std(ddof=0)) / mean > spread:
             continue
+        dates = sorted(g["dt"])
+        step = _median_step(dates)
+        # Похожая сумма — ещё не регулярность: две случайные поездки на такси
+        # по 3400 ₽ выглядят как подписка. Отличает их ритм, поэтому там, где
+        # интервалов хватает для оценки, требуем их постоянства.
+        if not _steady_intervals(dates):
+            continue
         rows.append(
             {
                 "Платёж": g["description"].mode().iat[0],
@@ -77,12 +84,89 @@ def recurring(df, min_occurrences=2, spread=0.2):
                 "Списаний": len(g),
                 "Месяцев": len(months),
                 "Средняя сумма": round(mean, 2),
+                # Приведение к месяцу: платёж раз в квартал нельзя складывать
+                # с ежемесячными как есть — месячная нагрузка вырастет втрое.
+                "В месяц": round(mean * (30.44 / step), 2) if step else round(mean, 2),
+                "Ритм": describe_step(step),
+                # Два списания — это гипотеза: ритм по ним не проверить.
+                # Выдавать её за установленный факт нечестно, отбрасывать —
+                # тоже (годовые и квартальные платежи иначе не увидеть никогда).
+                "Уверенность": "подтверждён" if len(g) >= 3 else "мало данных",
+                "Последний": dates[-1].strftime("%Y-%m-%d"),
+                "Ожидается": (dates[-1] + pd.Timedelta(days=step)).strftime("%Y-%m-%d")
+                if step
+                else "",
                 "Период": f"{months[0]} — {months[-1]}",
             }
         )
     if not rows:
         return pd.DataFrame()
-    return pd.DataFrame(rows).sort_values("Средняя сумма", ascending=False).reset_index(drop=True)
+    out = pd.DataFrame(rows)
+    # Подтверждённые выше предположений, внутри группы — по весу в месяц.
+    out["_order"] = (out["Уверенность"] == "подтверждён").astype(int)
+    return (
+        out.sort_values(["_order", "В месяц"], ascending=[False, False])
+        .drop(columns="_order")
+        .reset_index(drop=True)
+    )
+
+
+def _steady_intervals(dates, tolerance=0.4):
+    """Постоянны ли промежутки между списаниями.
+
+    По двум датам судить не о чем — один промежуток всегда «постоянен», такие
+    пары пропускаем дальше и отличаем в таблице по числу списаний. Начиная
+    с трёх дат разброс промежутков уже показателен: у подписки он близок
+    к нулю, у случайных покупок велик.
+    """
+    if len(dates) < 3:
+        return True
+    gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
+    gaps = [g for g in gaps if g > 0]
+    if len(gaps) < 2:
+        return True
+    mean = sum(gaps) / len(gaps)
+    if mean <= 0:
+        return False
+    return float(pd.Series(gaps).std(ddof=0)) / mean <= tolerance
+
+
+def _median_step(dates):
+    """Медианный интервал между списаниями в днях.
+
+    Медиана, а не среднее: одно случайное совпадение — например, докупка в тот
+    же день — не должно смещать оценку ритма.
+    """
+    if len(dates) < 2:
+        return 0
+    gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
+    gaps = [g for g in gaps if g > 0]
+    if not gaps:
+        return 0
+    return int(pd.Series(gaps).median())
+
+
+def describe_step(days):
+    """Человеческое название ритма списаний.
+
+    Границы широкие намеренно: месяц бывает 28 и 31 дня, а банк списывает
+    подписку то первого, то третьего числа.
+    """
+    if not days:
+        return ""
+    if days <= 2:
+        return "ежедневно"
+    if days <= 10:
+        return "раз в неделю"
+    if days <= 20:
+        return "раз в две недели"
+    if days <= 45:
+        return "раз в месяц"
+    if days <= 100:
+        return "раз в квартал"
+    if days <= 200:
+        return "раз в полгода"
+    return "раз в год"
 
 
 def budget_status(df, limits, month):

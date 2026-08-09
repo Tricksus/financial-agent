@@ -389,6 +389,37 @@ with tab_analytics:
                 pivot.loc["Итого"] = pivot.sum()
                 st.dataframe(pivot, width="stretch")
 
+            st.markdown("##### Сколько раз вы тратили")
+            st.caption(
+                "Не сумма, а число операций за месяц. Сумма может держаться "
+                "ровной, пока много мелких трат заменяет одну крупную — здесь "
+                "это видно."
+            )
+            counts = (
+                exp.groupby("month").size().reset_index(name="count").sort_values("month")
+            )
+            fig_c = px.line(counts, x="month", y="count", markers=True)
+            fig_c.update_traces(
+                line=dict(color=theme.SERIES[0], width=2),
+                marker=dict(size=9, color=theme.SERIES[0],
+                            line=dict(color=theme.SURFACE, width=2)),
+                hovertemplate="%{x}<br>%{y} операций<extra></extra>",
+            )
+            # Подписываем только последнюю точку: число над каждой — шум,
+            # остальные значения читаются по оси и во всплывающей подсказке.
+            last = counts.iloc[-1]
+            fig_c.add_annotation(
+                x=last["month"],
+                y=last["count"],
+                text=f"{int(last['count'])}",
+                showarrow=False,
+                yshift=16,
+                font=dict(color=theme.INK, size=13),
+            )
+            fig_c.update_layout(hovermode="x unified")
+            theme.style(fig_c, y_title="операций", legend=False, categorical_x=True)
+            st.plotly_chart(fig_c, width="stretch")
+
         monthly = d.groupby(["month", "type"])["amount"].sum().abs().reset_index()
         monthly["Тип"] = monthly["type"].map({"income": "Доходы", "expense": "Расходы"})
         fig2 = px.bar(
@@ -417,11 +448,25 @@ with tab_analytics:
                 )
             else:
                 st.dataframe(rec, width="stretch", hide_index=True)
-                st.metric(
+                sure = rec[rec["Уверенность"] == "подтверждён"]
+                c1, c2 = st.columns(2)
+                c1.metric(
                     "Обязательная нагрузка в месяц",
-                    fmt_money(float(rec["Средняя сумма"].sum())),
-                    help="Сумма средних списаний по всем найденным регулярным платежам.",
+                    fmt_money(float(sure["В месяц"].sum())),
+                    help="Только подтверждённые платежи — те, где три и более "
+                         "списания с постоянным промежутком. Суммы приведены "
+                         "к месяцу по ритму: квартальный платёж входит сюда "
+                         "третью частью, а не целиком.",
                 )
+                maybe = rec[rec["Уверенность"] != "подтверждён"]
+                if not maybe.empty:
+                    c2.metric(
+                        "Если считать и предположения",
+                        fmt_money(float(rec["В месяц"].sum())),
+                        help="Строки «мало данных» — это всего два списания. "
+                             "По двум датам ритм не проверить: возможно, это "
+                             "годовой платёж, а возможно — случайное совпадение сумм.",
+                    )
 
         with st.expander("🎯 Бюджеты по категориям", expanded=False):
             limits = storage.get_budgets()

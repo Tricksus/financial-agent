@@ -488,3 +488,57 @@ def test_update_assignments_applies_given_risk_to_every_row(db):
     risks = dict(zip(storage.fetch_df()["subcategory"], storage.fetch_df()["risk"]))
     assert risks["Разное"] == "высокий"
     assert risks["Пятерочка"] == ""
+
+
+# --- ритм регулярных платежей ----------------------------------------------
+
+def test_recurring_detects_monthly_rhythm():
+    df = pd.DataFrame([
+        _tx(1, "2026-05-06 10:00:00", -349.0, "expense", "Подписки", "Яндекс Плюс"),
+        _tx(2, "2026-06-06 10:00:00", -349.0, "expense", "Подписки", "Яндекс Плюс"),
+        _tx(3, "2026-07-06 10:00:00", -349.0, "expense", "Подписки", "Яндекс Плюс"),
+    ])
+    rec = insights.recurring(df)
+    assert rec.iloc[0]["Ритм"] == "раз в месяц"
+    assert rec.iloc[0]["Последний"] == "2026-07-06"
+    assert rec.iloc[0]["Ожидается"] == "2026-08-05"
+
+
+def test_recurring_detects_weekly_rhythm():
+    df = pd.DataFrame([
+        _tx(i, f"2026-05-{d:02d} 10:00:00", -500.0, "expense", "Продукты", "Пятерочка")
+        for i, d in enumerate([1, 8, 15, 22], start=1)
+    ] + [
+        _tx(5, "2026-06-01 10:00:00", -500.0, "expense", "Продукты", "Пятерочка"),
+    ])
+    assert insights.recurring(df).iloc[0]["Ритм"] == "раз в неделю"
+
+
+def test_quarterly_payment_is_not_counted_as_monthly_load():
+    """Платёж раз в квартал нельзя складывать с ежемесячными как есть.
+
+    Иначе обязательная нагрузка на месяц оказывается втрое больше настоящей.
+    """
+    df = pd.DataFrame([
+        _tx(1, "2026-01-10 10:00:00", -9000.0, "expense", "Ежемесячное", "Страховка"),
+        _tx(2, "2026-04-10 10:00:00", -9000.0, "expense", "Ежемесячное", "Страховка"),
+        _tx(3, "2026-07-10 10:00:00", -9000.0, "expense", "Ежемесячное", "Страховка"),
+    ])
+    rec = insights.recurring(df)
+    assert rec.iloc[0]["Ритм"] == "раз в квартал"
+    assert rec.iloc[0]["Средняя сумма"] == 9000.0
+    assert 2900 < rec.iloc[0]["В месяц"] < 3150
+
+
+def test_median_step_ignores_single_outlier():
+    """Одна докупка в тот же день не должна ломать оценку ритма."""
+    dates = [pd.Timestamp(d) for d in
+             ("2026-05-01", "2026-05-01", "2026-06-01", "2026-07-01")]
+    assert insights.describe_step(insights._median_step(dates)) == "раз в месяц"
+
+
+def test_describe_step_boundaries():
+    assert insights.describe_step(0) == ""
+    assert insights.describe_step(7) == "раз в неделю"
+    assert insights.describe_step(30) == "раз в месяц"
+    assert insights.describe_step(365) == "раз в год"
