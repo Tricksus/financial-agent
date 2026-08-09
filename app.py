@@ -4,7 +4,7 @@ import streamlit as st
 
 from agent import advisor, classifier, insights, llm, parser, storage
 from agent.categories import load_categories
-from agent.config import PROVIDER_TITLES, PROVIDERS, SOURCE_TITLES
+from agent.config import PROVIDER_TITLES, PROVIDERS, format_sources
 
 st.set_page_config(page_title="Финансовый агент", page_icon="💰", layout="wide")
 storage.init_db()
@@ -150,14 +150,14 @@ tab_import, tab_analytics, tab_tx, tab_memory = st.tabs(
 with tab_import:
     st.subheader("Загрузка выгрузки из банка")
     st.caption(
-        "Перетащите один или несколько файлов выгрузки (xlsx) в область ниже "
+        "Перетащите один или несколько файлов выгрузки (xlsx или pdf) в область ниже "
         "или нажмите, чтобы выбрать. Данные сохраняются в базу автоматически "
         "сразу после обработки — повторный импорт того же файла не создаёт дублей. "
         "Транзакции с риском неверной категории подсвечиваются цветом."
     )
     uploaded = st.file_uploader(
-        "Перетащите файлы выгрузки сюда (xlsx)",
-        type=["xlsx"],
+        "Перетащите файлы выгрузки сюда (xlsx, pdf)",
+        type=["xlsx", "pdf"],
         accept_multiple_files=True,
     )
     use_llm = st.checkbox(
@@ -170,10 +170,16 @@ with tab_import:
         total_cost = 0.0
         total_sources = {}
         for f in uploaded:
-            with st.spinner(f"Чтение {f.name}..."):
-                tx = parser.parse_xlsx(f, f.name)
+            try:
+                with st.spinner(f"Чтение {f.name}..."):
+                    tx = parser.parse_file(f, f.name)
+            except ValueError as exc:
+                # Чаще всего это скан вместо текстового PDF или чужой формат
+                # выгрузки: сообщение парсера пользователю понятнее трейсбека.
+                st.error(f"{f.name}: {exc}")
+                continue
             if tx.empty:
-                st.warning(f"{f.name}: нет операций со статусом OK")
+                st.warning(f"{f.name}: нет проведённых операций")
                 continue
             bar = st.progress(0, text=f"Классификация {f.name}...")
             tx, stats = classifier.classify(
@@ -216,8 +222,7 @@ with tab_import:
 
         srcs = st.session_state.get("last_sources", {})
         if srcs:
-            order = ["memory", "rule", "mcc", "llm", "weak", "none"]
-            parts = [f"{SOURCE_TITLES.get(k, k)}: {srcs[k]}" for k in order if srcs.get(k)]
+            parts = format_sources(srcs)
             st.caption(
                 "Чем разложено — " + " · ".join(parts) +
                 ". В модель уходит только то, что не удалось определить правилами, "

@@ -12,8 +12,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # для pdf_fixtures
 
-from agent import insights, mcc, storage  # noqa: E402
+from agent import insights, mcc, parser, storage  # noqa: E402
 from agent.categories import load_categories, validate_assignment  # noqa: E402
 from agent.classifier import build_rules, rule_classify  # noqa: E402
 
@@ -245,3 +246,145 @@ def test_budget_status_counts_only_target_month():
     ])
     status = insights.budget_status(df, {"Продукты": 10000.0}, "2026-06")
     assert status.iloc[0]["Потрачено"] == 12000.0
+
+
+# --- разбор PDF -------------------------------------------------------------
+# Вёрстка у каждого банка своя, поэтому проверяем не один формат, а три разных
+# способа подать те же данные: см. tests/pdf_fixtures.py.
+
+@pytest.fixture
+def pdf(tmp_path):
+    """Собирает синтетическую выписку нужной вёрстки."""
+    pytest.importorskip("pdfplumber")
+    pytest.importorskip("reportlab")
+    from pdf_fixtures import make_pdf
+
+    def build(layout):
+        path = make_pdf(tmp_path / f"{layout}.pdf", layout)
+        if path is None:
+            pytest.skip("в системе нет шрифта с кириллицей")
+        return path
+
+    return build
+
+
+def test_pdf_balance_column_is_not_taken_as_amount(pdf):
+    """Справа от суммы стоит остаток на счёте — принять его за сумму нельзя.
+
+    Это главная ловушка табличных выписок: суммы там две, и правая больше.
+    """
+    df = parser.parse_file(pdf("tbank"), "tbank.pdf")
+    assert list(df["amount"]) == [-1234.56, -450.0, 120000.0]
+
+
+def test_pdf_reads_mcc_and_marks_income(pdf):
+    df = parser.parse_file(pdf("tbank"), "tbank.pdf")
+    assert list(df["mcc"]) == ["5411", "4121", ""]
+    assert list(df["type"]) == ["expense", "expense", "income"]
+
+
+def test_pdf_totals_are_not_operations(pdf):
+    """Строку «Итого расходов» нельзя импортировать как трату."""
+    df = parser.parse_file(pdf("tbank"), "tbank.pdf")
+    assert len(df) == 3
+    assert not df["description"].str.contains("Итого").any()
+
+
+def test_pdf_multiline_description_is_glued(pdf):
+    """Описание переносится на вторую строку без даты — она часть операции."""
+    df = parser.parse_file(pdf("sber"), "sber.pdf")
+    assert "MAGNIT MM TVERSKAYA" in df.iloc[0]["description"]
+    assert df.iloc[0]["bank_category"] == "Супермаркеты"
+    assert len(df) == 3
+
+
+def test_pdf_sign_from_separate_columns(pdf):
+    """Знака в тексте нет: приход и расход разнесены по колонкам."""
+    df = parser.parse_file(pdf("alfa"), "alfa.pdf")
+    assert list(df["amount"]) == [-3199.0, 10000.0, -2450.3]
+
+
+def test_parse_money_handles_bank_formats():
+    from agent.pdf_parser import parse_money
+
+    assert parse_money("1 234,56 ₽") == 1234.56
+    assert parse_money("-1.234,56") == -1234.56
+    assert parse_money("(450,00)") == -450.0
+    assert parse_money("1,234.56") == 1234.56
+    assert parse_money("abc") is None
+
+
+def test_parse_date_handles_bank_formats():
+    from agent.pdf_parser import parse_date
+
+    assert parse_date("05.08.2026").strftime("%Y-%m-%d") == "2026-08-05"
+    assert parse_date("05/08/26").strftime("%Y-%m-%d") == "2026-08-05"
+    assert parse_date("2026-08-05").strftime("%Y-%m-%d") == "2026-08-05"
+    assert parse_date("5 августа 2026").strftime("%Y-%m-%d") == "2026-08-05"
+    assert parse_date("31.02.2026") is None
+
+
+def test_parse_file_rejects_unknown_format(tmp_path):
+    path = tmp_path / "выписка.csv"
+    path.write_text("dt,amount\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="не поддерживается"):
+        parser.parse_file(path, path.name)
+
+
+# --- дедупликация между форматами ------------------------------------------
+
+def _row(dt, amount, description, source):
+    return {
+        "dt": dt, "amount": amount, "type": "expense" if amount < 0 else "income",
+        "category": "Продукты", "subcategory": "Пятерочка", "risk": "",
+        "description": description, "bank_category": "", "mcc": "5411",
+        "card": "*1", "source_file": source,
+    }
+
+
+def test_same_operation_from_xlsx_and_pdf_is_not_duplicated(db):
+    """Один период, два формата: описание разное, операция одна.
+
+    В xlsx приходит «PYATEROCHKA 4412», в PDF — «PYATEROCHKA 8801 MOSCOW».
+    Точное сравнение строк такие записи развело бы, и траты удвоились бы.
+    """
+    storage.insert_many(pd.DataFrame([
+        _row("2026-08-05 10:00:00", -1234.56, "PYATEROCHKA 4412", "august.xlsx")
+    ]))
+    added, skipped = storage.insert_many(pd.DataFrame([
+        _row("2026-08-05", -1234.56, "PYATEROCHKA 8801 MOSCOW", "august.pdf")
+    ]))
+    assert (added, skipped) == (0, 1)
+    assert len(storage.fetch_df()) == 1
+
+
+def test_repeated_purchases_same_day_are_kept(db):
+    """Две настоящие покупки в одном месте за день — не дубли.
+
+    Дедупликация не должна съедать данные: повторы различаются по счётчику.
+    """
+    added, _ = storage.insert_many(pd.DataFrame([
+        _row("2026-08-05 10:00:00", -500.0, "PYATEROCHKA 4412", "august.xlsx"),
+        _row("2026-08-05 19:30:00", -500.0, "PYATEROCHKA 4412", "august.xlsx"),
+    ]))
+    assert added == 2
+    assert len(storage.fetch_df()) == 2
+
+
+def test_reimport_of_same_file_adds_nothing(db):
+    tx = pd.DataFrame([
+        _row("2026-08-05 10:00:00", -500.0, "PYATEROCHKA 4412", "august.xlsx"),
+        _row("2026-08-05 19:30:00", -500.0, "PYATEROCHKA 4412", "august.xlsx"),
+    ])
+    storage.insert_many(tx)
+    added, skipped = storage.insert_many(tx)
+    assert (added, skipped) == (0, 2)
+
+
+def test_income_and_expense_same_day_not_merged(db):
+    """Одинаковая сумма в плюс и в минус — разные операции, а не дубль."""
+    added, _ = storage.insert_many(pd.DataFrame([
+        _row("2026-08-05 10:00:00", -1000.0, "Перевод Иванов", "a.xlsx"),
+        _row("2026-08-05 10:00:00", 1000.0, "Перевод Иванов", "a.xlsx"),
+    ]))
+    assert added == 2

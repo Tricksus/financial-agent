@@ -2,12 +2,12 @@ import argparse
 from pathlib import Path
 
 from agent import classifier, llm, parser, storage
-from agent.config import PROVIDERS, SOURCE_TITLES
+from agent.config import PROVIDERS, format_sources
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Импорт банковской выгрузки (xlsx) в базу")
-    ap.add_argument("files", nargs="+", help="пути к файлам xlsx")
+    ap = argparse.ArgumentParser(description="Импорт банковской выгрузки (xlsx, pdf) в базу")
+    ap.add_argument("files", nargs="+", help="пути к файлам выгрузки (xlsx или pdf)")
     ap.add_argument("--provider", choices=PROVIDERS, default=None,
                     help="провайдер LLM (по умолчанию — из .env)")
     ap.add_argument("--model", default=None, help="имя модели (по умолчанию — из .env)")
@@ -22,7 +22,11 @@ def main():
     storage.init_db()
     for path in args.files:
         path = Path(path)
-        tx = parser.parse_xlsx(path, path.name)
+        try:
+            tx = parser.parse_file(path, path.name)
+        except ValueError as exc:
+            print(f"{path.name}: ⚠ {exc}")
+            continue
         print(f"{path.name}: операций — {len(tx)}")
         tx, stats = classifier.classify(
             tx,
@@ -35,7 +39,7 @@ def main():
         if stats["error"]:
             print(f"  ⚠ LLM: {stats['error']}")
         added, skipped = storage.insert_many(tx)
-        src = ", ".join(f"{SOURCE_TITLES.get(k, k)}: {v}" for k, v in sorted(stats["sources"].items()))
+        src = ", ".join(format_sources(stats["sources"]))
         print(f"  добавлено: {added}, пропущено дублей: {skipped}")
         print(f"  источники — {src}")
         u = stats["usage"]

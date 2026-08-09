@@ -1,4 +1,8 @@
+from pathlib import Path
+
 import pandas as pd
+
+COLUMNS =["dt", "amount", "type", "description", "bank_category", "mcc", "card", "source_file"]
 
 COLUMN_MAP = {
     "Дата операции": "dt",
@@ -36,6 +40,27 @@ def parse_xlsx(source, source_name=""):
 
     df["type"] = df["amount"].map(lambda a: "income" if a > 0 else "expense")
     df["source_file"] = source_name
-    return df[
-        ["dt", "amount", "type", "description", "bank_category", "mcc", "card", "source_file"]
-    ].reset_index(drop=True)
+    return df[COLUMNS].reset_index(drop=True)
+
+
+def _suffix(source, source_name):
+    """Расширение файла: у выгрузки из Streamlit его знает только имя."""
+    name = source_name or getattr(source, "name", "") or str(source)
+    return Path(str(name)).suffix.lower()
+
+
+def parse_file(source, source_name=""):
+    """Разбирает выгрузку любого поддерживаемого формата.
+
+    Формат определяем по расширению, а не по содержимому: банки отдают xlsx и
+    PDF, и перепутать их нельзя. Обе ветки возвращают одинаковый набор колонок,
+    поэтому классификация и аналитика ниже по конвейеру про формат не знают.
+    """
+    suffix = _suffix(source, source_name)
+    if suffix == ".pdf":
+        from .pdf_parser import parse_pdf
+
+        return parse_pdf(source, source_name)
+    if suffix in (".xlsx", ".xlsm", ""):
+        return parse_xlsx(source, source_name)
+    raise ValueError(f"Формат {suffix or '?'} не поддерживается — нужен xlsx или pdf")

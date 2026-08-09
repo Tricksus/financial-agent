@@ -3,16 +3,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CATEGORIES_PATH = ROOT / "categories.yaml"
-DB_PATH = ROOT / "data" / "finance.db"
 INPUT_DIR = ROOT / "input"
 
 # Ключи и настройки читаются из .env (см. .env.example). Файл в git не попадает.
+# Загружаем до чтения переменных: ниже они уже нужны.
 try:
     from dotenv import load_dotenv
 
     load_dotenv(ROOT / ".env")
 except ImportError:
     pass
+
+# Путь к базе можно переопределить — удобно держать отдельную базу для проб,
+# не смешивая её с рабочей.
+DB_PATH = Path(os.getenv("FINANCE_DB") or (ROOT / "data" / "finance.db")).expanduser()
 
 
 def _int_env(name, default):
@@ -64,3 +68,22 @@ SOURCE_TITLES = {
     "weak": "не определено",
     "none": "не определено",
 }
+
+# Порядок вывода — по возрастанию стоимости источника, от памяти к LLM.
+SOURCE_ORDER = ("memory", "rule", "mcc", "llm", "weak", "none")
+
+
+def format_sources(sources):
+    """Собирает «память: 3 · правила: 12» из счётчиков источников.
+
+    Складывает то, что показывается одинаково: «weak» и «none» для пользователя
+    оба означают «не определено», и печатать их двумя строками — путаница.
+    """
+    merged = {}
+    for key in SOURCE_ORDER:
+        count = (sources or {}).get(key)
+        if not count:
+            continue
+        title = SOURCE_TITLES.get(key, key)
+        merged[title] = merged.get(title, 0) + count
+    return [f"{title}: {count}" for title, count in merged.items()]

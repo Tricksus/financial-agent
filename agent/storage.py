@@ -35,8 +35,18 @@ CREATE TABLE IF NOT EXISTS transactions (
     card TEXT NOT NULL DEFAULT '',
     source_file TEXT NOT NULL DEFAULT '',
     imported_at TEXT NOT NULL,
+    dedup_key TEXT NOT NULL DEFAULT '',
     UNIQUE (dt, amount, description, card)
 );
+"""
+
+# Второй ключ дедупликации — по дате, сумме и очищенному описанию. Нужен потому,
+# что одну и ту же операцию xlsx и PDF описывают по-разному, и без него импорт
+# одного периода в двух форматах задваивает все траты. Создаётся отдельно от
+# схемы: на базе, созданной до появления колонки, её сначала надо добавить.
+DEDUP_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS ix_transactions_dedup
+    ON transactions(dedup_key) WHERE dedup_key <> ''
 """
 
 
@@ -54,15 +64,64 @@ def init_db():
         if "risk" not in cols:
             conn.execute("ALTER TABLE transactions ADD COLUMN risk TEXT NOT NULL DEFAULT ''")
             conn.execute("UPDATE transactions SET risk = 'высокий' WHERE subcategory = 'Разное'")
+        if "dedup_key" not in cols:
+            conn.execute("ALTER TABLE transactions ADD COLUMN dedup_key TEXT NOT NULL DEFAULT ''")
+            _backfill_dedup(conn)
+        conn.execute(DEDUP_INDEX)
+
+
+def dedup_key(dt, amount, description, occurrence=0):
+    """Ключ операции, не зависящий от того, из какого файла она пришла.
+
+    Время отбрасываем: в xlsx оно есть, в PDF обычно нет. Описание чистим
+    ``normalize_key``, иначе «PYATEROCHKA 4412» и «Пятёрочка» разойдутся.
+    Номер повторения различает несколько одинаковых покупок за один день —
+    без него вторая такая покупка выглядела бы дублем первой.
+    """
+    day = pd.to_datetime(dt, errors="coerce")
+    if pd.isna(day):
+        return ""
+    return f"{day.strftime('%Y-%m-%d')}|{float(amount):.2f}|{normalize_key(description)}|{occurrence}"
+
+
+def _with_occurrence(items):
+    """Нумерует повторы одинаковых ключей: 0, 1, 2… Возвращает готовые ключи."""
+    seen, keys = {}, []
+    for dt, amount, description in items:
+        base = dedup_key(dt, amount, description)
+        if not base:
+            keys.append("")
+            continue
+        stem = base.rsplit("|", 1)[0]
+        index = seen.get(stem, 0)
+        seen[stem] = index + 1
+        keys.append(f"{stem}|{index}")
+    return keys
+
+
+def _backfill_dedup(conn):
+    """Проставляет ключи уже сохранённым операциям при обновлении схемы."""
+    rows = conn.execute(
+        "SELECT id, dt, amount, description FROM transactions ORDER BY dt, id"
+    ).fetchall()
+    if not rows:
+        return
+    keys = _with_occurrence([(r[1], r[2], r[3]) for r in rows])
+    conn.executemany(
+        "UPDATE transactions SET dedup_key = ? WHERE id = ?",
+        [(key, row[0]) for row, key in zip(rows, keys) if key],
+    )
 
 
 def insert_many(df):
     init_db()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     added = skipped = 0
+    rows = list(df.itertuples())
+    keys = _with_occurrence([(r.dt, r.amount, r.description) for r in rows])
     conn = _connect()
     cur = conn.cursor()
-    for r in df.itertuples():
+    for r, key in zip(rows, keys):
         dt = pd.to_datetime(r.dt, errors="coerce")
         if pd.isna(dt) or pd.isna(r.amount):
             skipped += 1
@@ -71,8 +130,8 @@ def insert_many(df):
             """
             INSERT OR IGNORE INTO transactions
                 (dt, amount, type, category, subcategory, risk, description,
-                 bank_category, mcc, card, source_file, imported_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 bank_category, mcc, card, source_file, imported_at, dedup_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 dt.isoformat(sep=" "),
@@ -87,6 +146,7 @@ def insert_many(df):
                 str(r.card),
                 str(r.source_file),
                 now,
+                key,
             ),
         )
         if cur.rowcount:
