@@ -2,6 +2,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+import theme
 from agent import advisor, classifier, insights, llm, parser, storage
 from agent.categories import load_categories
 from agent.config import PROVIDER_TITLES, PROVIDERS, format_sources
@@ -294,20 +295,99 @@ with tab_analytics:
         m3.metric("Баланс", fmt_money(income_total - expense_total))
 
         level = st.radio("Разбивка расходов", ["Категории", "Подкатегории"], horizontal=True)
-        exp = d[d["type"] == "expense"].copy()
-        if level == "Категории":
-            exp["label"] = exp["category"]
-        else:
-            exp["label"] = exp["category"] + " / " + exp["subcategory"]
+
+        def labels_of(frame):
+            out = frame[frame["type"] == "expense"].copy()
+            out["label"] = (
+                out["category"]
+                if level == "Категории"
+                else out["category"] + " / " + out["subcategory"]
+            )
+            return out
+
+        exp = labels_of(d)
+        # Порядок цветов считаем по всей базе, а не по выбранному периоду:
+        # иначе смена фильтра перекрашивает категории, и «еда — синяя»
+        # перестаёт быть правдой.
+        order_all = (
+            labels_of(df).groupby("label")["amount"].sum().abs().sort_values(ascending=False)
+        )
+        _, top_names = theme.fold_tail(order_all)
+        palette = theme.color_map(top_names)
+
+        def to_label(name):
+            return name if name in palette else theme.OTHER_LABEL
+
         grp = exp.groupby("label")["amount"].sum().abs().sort_values(ascending=False)
 
         if grp.empty:
             st.info("Расходов за выбранный период нет")
         else:
-            fig = px.pie(values=grp.values, names=grp.index, hole=0.5)
-            fig.update_traces(textinfo="percent+label")
-            fig.update_layout(title="Расходы по категориям", margin=dict(t=40, b=10))
+            shown, _ = theme.fold_tail(grp)
+            fig = px.pie(
+                values=shown.values,
+                names=shown.index,
+                hole=0.62,
+                color=shown.index,
+                color_discrete_map=palette,
+            )
+            # Подпись только долей: имена уже в легенде, а дублировать их на
+            # каждом сегменте — шум, из-за которого мелкие доли не читаются.
+            fig.update_traces(
+                textinfo="percent",
+                texttemplate="%{percent:.0%}",
+                textposition="inside",
+                insidetextfont=dict(color=theme.SURFACE, size=12),
+                marker=dict(line=dict(color=theme.SURFACE, width=2)),
+                hovertemplate="%{label}<br>%{value:,.0f} ₽ · %{percent:.1%}<extra></extra>",
+                sort=False,
+            )
+            theme.style(fig, title=f"Структура расходов · {level.lower()}")
             st.plotly_chart(fig, width="stretch")
+
+        st.markdown("##### Траты по месяцам")
+        st.caption(
+            "Высота столбца — сколько ушло за месяц, цвет — на что именно. "
+            "Так видно не только когда потрачено больше, но и за счёт чего."
+        )
+        if exp.empty:
+            st.info("Расходов за выбранный период нет")
+        else:
+            stacked = exp.copy()
+            stacked["label"] = stacked["label"].map(to_label)
+            by_month = (
+                stacked.groupby(["month", "label"])["amount"].sum().abs().reset_index()
+            )
+            fig_m = px.bar(
+                by_month,
+                x="month",
+                y="amount",
+                color="label",
+                color_discrete_map=palette,
+                category_orders={"label": top_names + [theme.OTHER_LABEL]},
+            )
+            fig_m.update_traces(
+                # Зазор цвета подложки вместо контурной обводки: сегменты
+                # разделены, но лишней линии на графике нет.
+                marker_line_color=theme.SURFACE,
+                marker_line_width=2,
+                hovertemplate="%{fullData.name}<br>%{x} · %{y:,.0f} ₽<extra></extra>",
+            )
+            fig_m.update_layout(barmode="stack", bargap=0.45)
+            theme.style(fig_m, y_title="₽", categorical_x=True)
+            st.plotly_chart(fig_m, width="stretch")
+
+            # График показывает форму, таблица — точные числа. Наводить курсор,
+            # чтобы узнать значение, должно быть удобством, а не единственным
+            # способом его прочитать.
+            with st.expander("Те же данные таблицей", expanded=False):
+                pivot = (
+                    by_month.pivot(index="label", columns="month", values="amount")
+                    .fillna(0)
+                    .round(0)
+                )
+                pivot.loc["Итого"] = pivot.sum()
+                st.dataframe(pivot, width="stretch")
 
         monthly = d.groupby(["month", "type"])["amount"].sum().abs().reset_index()
         monthly["Тип"] = monthly["type"].map({"income": "Доходы", "expense": "Расходы"})
@@ -317,14 +397,15 @@ with tab_analytics:
             y="amount",
             color="Тип",
             barmode="group",
-            color_discrete_map={"Доходы": "#2ca02c", "Расходы": "#d62728"},
+            color_discrete_map={"Доходы": theme.INCOME, "Расходы": theme.EXPENSE},
         )
-        fig2.update_layout(
-            title="Доходы и расходы по месяцам",
-            xaxis_title="Месяц",
-            yaxis_title="Сумма, ₽",
-            margin=dict(t=40, b=10),
+        fig2.update_traces(
+            marker_line_color=theme.SURFACE,
+            marker_line_width=2,
+            hovertemplate="%{fullData.name}<br>%{x} · %{y:,.0f} ₽<extra></extra>",
         )
+        fig2.update_layout(bargap=0.45)
+        theme.style(fig2, title="Доходы и расходы по месяцам", y_title="₽", categorical_x=True)
         st.plotly_chart(fig2, width="stretch")
 
         with st.expander("🔁 Регулярные платежи", expanded=False):

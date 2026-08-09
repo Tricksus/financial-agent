@@ -1,0 +1,16 @@
+# Тёмная тема под палитру графиков (см. theme.py): подложка та же, на которой
+# проверялась различимость цветов. Без этого графики живут на одном фоне,
+# а интерфейс — на другом.
+[theme]
+base = "dark"
+primaryColor = "#3987e5"
+backgroundColor = "#141413"
+secondaryBackgroundColor = "#1a1a19"
+textColor = "#ffffff"
+font = "sans serif"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
