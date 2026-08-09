@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # для pdf_fixtures
 
 from agent import insights, mcc, parser, storage  # noqa: E402
 from agent.categories import load_categories, validate_assignment  # noqa: E402
-from agent.classifier import build_rules, rule_classify  # noqa: E402
+from agent.classifier import build_rules, classify, rule_classify  # noqa: E402
 
 
 @pytest.fixture
@@ -388,3 +388,103 @@ def test_income_and_expense_same_day_not_merged(db):
         _row("2026-08-05 10:00:00", 1000.0, "Перевод Иванов", "a.xlsx"),
     ]))
     assert added == 2
+
+
+# --- правила, заведённые человеком -----------------------------------------
+
+def test_user_rule_beats_builtin_rule(rules, db):
+    """Правило человека сильнее встроенного, даже если ключ короче.
+
+    Встроенный синоним «магнит косметик» длиннее и в общем порядке победил бы,
+    но спорить с явным решением человека агент не должен.
+    """
+    expense_tree, income_tree = load_categories()
+    with_user = build_rules(expense_tree, income_tree, {"магнит": ("Вредности", "Алкоголь")})
+    cat, sub, source = rule_classify("МАГНИТ КОСМЕТИК", "", -500, with_user, mcc="")
+    assert (cat, sub, source) == ("Вредности", "Алкоголь", "user_rule")
+
+
+def test_user_rule_marked_as_own_source(rules):
+    expense_tree, income_tree = load_categories()
+    with_user = build_rules(expense_tree, income_tree, {"кофейня у дома": ("Продукты", "Разное")})
+    assert rule_classify("Кофейня у дома", "", -300, with_user, mcc="")[2] == "user_rule"
+
+
+def test_longer_user_rule_wins_over_shorter(rules):
+    """Внутри правил человека приоритет по длине: точнее совпадение — точнее ответ."""
+    expense_tree, income_tree = load_categories()
+    user = {"магнит": ("Продукты", "Магнит"), "магнит косметик": ("Красота", "Магнит Костметик")}
+    built = build_rules(expense_tree, income_tree, user)
+    assert rule_classify("MAGNIT KOSMETIK", "магнит косметик", -700, built, mcc="")[1] == "Магнит Костметик"
+
+
+def test_add_rule_normalizes_pattern(db):
+    """Регистр и «ё» не должны плодить одинаковые правила."""
+    storage.add_rule("  ПЯТЁРОЧКА  ", "Продукты", "Пятерочка")
+    assert storage.user_rules() == {"пятерочка": ("Продукты", "Пятерочка")}
+
+
+def test_add_rule_updates_existing(db):
+    storage.add_rule("ozon", "Маркетплейсы", "Ozon.ru")
+    storage.add_rule("ozon", "Крупное_Разное", "Разное")
+    assert storage.user_rules()["ozon"] == ("Крупное_Разное", "Разное")
+
+
+def test_delete_rules(db):
+    storage.add_rule("ozon", "Маркетплейсы", "Ozon.ru")
+    storage.add_rule("wb", "Маркетплейсы", "WILDBERRIES")
+    assert storage.delete_rules(["ozon"]) == 1
+    assert list(storage.user_rules()) == ["wb"]
+
+
+def test_user_rule_is_not_sent_to_llm(db):
+    """Операция, разложенная правилом человека, не должна уходить в модель.
+
+    Иначе смысл правил теряется: за них снова платили бы на каждом импорте.
+    """
+    storage.add_rule("некий магазин", "Продукты", "Пятерочка")
+    tx = pd.DataFrame([{
+        "dt": "2026-05-01 10:00:00", "amount": -100.0, "type": "expense",
+        "description": "НЕКИЙ МАГАЗИН 12", "bank_category": "", "mcc": "",
+        "card": "*1", "source_file": "t.xlsx",
+    }])
+    out, stats = classify(tx, use_llm=False)
+    assert out.iloc[0]["subcategory"] == "Пятерочка"
+    assert stats["sources"] == {"user_rule": 1}
+    assert out.iloc[0]["risk"] == ""
+
+
+def test_update_assignments_keeps_high_risk_for_raznoe(db):
+    """«Разное» остаётся высоким риском независимо от переданной метки."""
+    tx = pd.DataFrame([{
+        "dt": "2026-05-01 10:00:00", "amount": -100.0, "type": "expense",
+        "category": "Продукты", "subcategory": "Магнит", "risk": "",
+        "description": "MAGNIT", "bank_category": "", "mcc": "5411",
+        "card": "*1", "source_file": "t.xlsx",
+    }])
+    storage.insert_many(tx)
+    rid = int(storage.fetch_df().iloc[0]["id"])
+    storage.update_assignments({rid: ("Крупное_Разное", "Разное")}, risk="")
+    assert storage.fetch_df().iloc[0]["risk"] == "высокий"
+
+
+def test_update_assignments_applies_given_risk_to_every_row(db):
+    """Метка риска не должна «залипать» после строки с «Разное»."""
+    tx = pd.DataFrame([
+        {"dt": "2026-05-01 10:00:00", "amount": -100.0, "type": "expense",
+         "category": "Продукты", "subcategory": "Магнит", "risk": "средний",
+         "description": "MAGNIT", "bank_category": "", "mcc": "", "card": "*1",
+         "source_file": "t.xlsx"},
+        {"dt": "2026-05-02 10:00:00", "amount": -200.0, "type": "expense",
+         "category": "Продукты", "subcategory": "Магнит", "risk": "средний",
+         "description": "PYATEROCHKA", "bank_category": "", "mcc": "", "card": "*1",
+         "source_file": "t.xlsx"},
+    ])
+    storage.insert_many(tx)
+    ids = [int(i) for i in storage.fetch_df()["id"]]
+    storage.update_assignments(
+        {ids[0]: ("Крупное_Разное", "Разное"), ids[1]: ("Продукты", "Пятерочка")}, risk=""
+    )
+    risks = dict(zip(storage.fetch_df()["subcategory"], storage.fetch_df()["risk"]))
+    assert risks["Разное"] == "высокий"
+    assert risks["Пятерочка"] == ""

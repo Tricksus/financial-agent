@@ -14,6 +14,15 @@ expense_cats = [c["name"] for c in expense_tree]
 income_cats = [c["name"] for c in income_tree]
 all_cats = expense_cats + [c for c in income_cats if c not in expense_cats]
 
+
+def subcategories_of(name):
+    """Подкатегории категории — из справочника расходов или доходов."""
+    for tree in (expense_tree, income_tree):
+        for cat in tree:
+            if cat["name"] == name:
+                return list(cat.get("subcategories", [])) or ["Разное"]
+    return ["Разное"]
+
 with st.sidebar:
     st.subheader("⚙️ Модель")
     _auto = llm.resolve_provider()
@@ -143,8 +152,8 @@ def advisor_dialog(df, provider, model):
         st.rerun()
 
 
-tab_import, tab_analytics, tab_tx, tab_memory = st.tabs(
-    ["📥 Импорт", "📊 Аналитика", "📝 Транзакции", "🧠 Память"]
+tab_import, tab_analytics, tab_tx, tab_rules, tab_memory = st.tabs(
+    ["📥 Импорт", "📊 Аналитика", "📝 Транзакции", "📐 Правила", "🧠 Память"]
 )
 
 with tab_import:
@@ -472,6 +481,134 @@ with tab_tx:
             else:
                 st.success(f"Добавлено: {added}, обновлено: {updated}, удалено: {deleted}")
                 st.rerun()
+
+with tab_rules:
+    st.subheader("Правила классификации")
+    st.caption(
+        "Правило ловит фрагмент описания и раскладывает операцию бесплатно — "
+        "в отличие от памяти, которая помнит конкретные описания, оно сработает "
+        "и на точках сети, которых в базе ещё не было. Ваши правила сильнее "
+        "встроенных: если завести «магнит → Красота», спорить агент не будет."
+    )
+
+    rules_now = storage.rules_df()
+    all_tx = storage.fetch_df()
+
+    st.markdown("##### Новое правило")
+    r1, r2, r3 = st.columns([2, 1, 1])
+    pattern = r1.text_input(
+        "Фрагмент описания",
+        key="rule_pattern",
+        placeholder="magnit",
+        help="Регистр и «ё» не важны. Короткий фрагмент ловит больше: «magnit» поймает и MAGNIT MM, и MAGNIT-KOSMETIK.",
+    ).strip()
+    rule_cat = r2.selectbox("Категория", all_cats, key="rule_category")
+    rule_subs = subcategories_of(rule_cat)
+    rule_sub = r3.selectbox("Подкатегория", rule_subs, key="rule_subcategory")
+
+    # Показываем, что правило поймает, до того как оно заведено: короткий
+    # фрагмент вроде «ka» цепляет пол-базы, и увидеть это надо заранее.
+    matched = pd.DataFrame()
+    if pattern:
+        needle = pattern.lower().replace("ё", "е")
+        haystack = (
+            all_tx["description"].fillna("").str.lower().str.replace("ё", "е", regex=False)
+            if not all_tx.empty
+            else pd.Series(dtype=str)
+        )
+        matched = all_tx[haystack.str.contains(needle, regex=False, na=False)] if not all_tx.empty else pd.DataFrame()
+        if matched.empty:
+            st.info("В базе пока нет операций с таким фрагментом — правило начнёт работать при импорте.")
+        else:
+            wrong = matched[
+                (matched["category"] != rule_cat) | (matched["subcategory"] != rule_sub)
+            ]
+            st.success(
+                f"Поймает операций: {len(matched)} на {matched['amount'].abs().sum():,.0f} ₽"
+                f" · из них сейчас разложено иначе: {len(wrong)}".replace(",", " ")
+            )
+            with st.expander("Какие именно операции", expanded=False):
+                st.dataframe(
+                    matched[["dt", "description", "category", "subcategory", "amount"]]
+                    .rename(columns={
+                        "dt": "Дата", "description": "Описание", "category": "Категория",
+                        "subcategory": "Подкатегория", "amount": "Сумма",
+                    }),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+    b1, b2 = st.columns([1, 2])
+    if b1.button("Добавить правило", type="primary", disabled=not pattern):
+        storage.add_rule(pattern, rule_cat, rule_sub)
+        st.success(f"Правило «{pattern}» → {rule_cat} / {rule_sub} сохранено.")
+        st.rerun()
+    apply_now = b2.checkbox(
+        "Сразу применить к уже импортированным операциям",
+        value=False,
+        key="rule_apply_now",
+        help="Без этого правило подействует только на следующий импорт.",
+    )
+    if apply_now and pattern and not matched.empty:
+        if b2.button(f"Переразложить {len(matched)} операций"):
+            storage.add_rule(pattern, rule_cat, rule_sub)
+            storage.update_assignments(
+                {int(r.id): (rule_cat, rule_sub) for r in matched.itertuples()}
+            )
+            st.success(f"Правило сохранено, переразложено операций: {len(matched)}")
+            st.rerun()
+
+    st.divider()
+    st.markdown("##### Что чаще всего остаётся неразобранным")
+    st.caption("Это кандидаты в правила: операции, которые агент не смог разложить сам.")
+    if all_tx.empty:
+        st.info("База пуста — сначала импортируйте выгрузку.")
+    else:
+        unresolved = all_tx[(all_tx["subcategory"] == "Разное") | (all_tx["risk"] == "высокий")].copy()
+        if unresolved.empty:
+            st.success("Все операции разложены по подкатегориям — заводить нечего.")
+        else:
+            unresolved["Ключ"] = unresolved["description"].map(storage.normalize_key)
+            top = (
+                unresolved.groupby("Ключ")
+                .agg(Операций=("id", "count"), Сумма=("amount", lambda s: round(s.abs().sum(), 2)),
+                     Пример=("description", "first"))
+                .sort_values(["Операций", "Сумма"], ascending=False)
+                .head(15)
+                .reset_index()
+            )
+            st.dataframe(top, width="stretch", hide_index=True)
+
+    st.divider()
+    st.markdown("##### Действующие правила")
+    if rules_now.empty:
+        st.info("Своих правил пока нет. Встроенные продолжают работать.")
+    else:
+        view_rules = pd.DataFrame(
+            {
+                "Фрагмент": rules_now["pattern"],
+                "Категория": rules_now["category"],
+                "Подкатегория": rules_now["subcategory"],
+                "Удалить": False,
+            }
+        )
+        edited_rules = st.data_editor(
+            view_rules,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Фрагмент": st.column_config.TextColumn("Фрагмент", disabled=True, width="large"),
+                "Категория": st.column_config.TextColumn("Категория", disabled=True),
+                "Подкатегория": st.column_config.TextColumn("Подкатегория", disabled=True),
+                "Удалить": st.column_config.CheckboxColumn("Удалить"),
+            },
+            key="rules_editor",
+        )
+        to_drop = edited_rules.loc[edited_rules["Удалить"], "Фрагмент"].tolist()
+        if st.button("Удалить отмеченные", disabled=not to_drop):
+            storage.delete_rules(to_drop)
+            st.success(f"Удалено правил: {len(to_drop)}")
+            st.rerun()
 
 with tab_memory:
     st.subheader("Что агент уже знает")

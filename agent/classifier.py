@@ -101,18 +101,34 @@ SYSTEM_PROMPT = (
 GENERIC_SUBS = {"разное", "прочее", "другое"}
 
 
-def build_rules(expense_tree, income_tree):
+def build_rules(expense_tree, income_tree, user_rules=None):
+    """Собирает словари правил: точные (strong) и расплывчатые (weak).
+
+    Правила человека идут первыми и потому побеждают встроенные: если он завёл
+    «магнит → Красота», спорить с ним справочником неправильно. Внутри каждой
+    группы порядок по длине ключа — длинное совпадение точнее короткого
+    («магнит косметик» должен выиграть у «магнит»).
+    """
     strong, weak = {}, {}
     for cat in expense_tree:
         for sub in cat.get("subcategories", []):
             if sub.lower() in GENERIC_SUBS:
                 continue
-            strong[sub.lower()] = (cat["name"], sub)
+            strong[sub.lower()] = (cat["name"], sub, "rule")
     for key, val in EXTRA_SYNONYMS.items():
-        (weak if val[1] == "Разное" else strong)[key] = val
-    strong = dict(sorted(strong.items(), key=lambda kv: len(kv[0]), reverse=True))
-    weak = dict(sorted(weak.items(), key=lambda kv: len(kv[0]), reverse=True))
-    return strong, weak
+        if val[1] == "Разное":
+            weak[key] = val
+        else:
+            strong[key] = (val[0], val[1], "rule")
+
+    by_length = lambda kv: len(kv[0])  # noqa: E731
+    merged = {}
+    for key, val in sorted((user_rules or {}).items(), key=by_length, reverse=True):
+        merged[key] = (val[0], val[1], "user_rule")
+    for key, val in sorted(strong.items(), key=by_length, reverse=True):
+        merged.setdefault(key, val)
+    weak = dict(sorted(weak.items(), key=by_length, reverse=True))
+    return merged, weak
 
 
 def rule_classify(description, bank_category, amount, rules, mcc=""):
@@ -136,7 +152,7 @@ def rule_classify(description, bank_category, amount, rules, mcc=""):
     strong, weak = rules
     for key, val in strong.items():
         if key in text:
-            return val[0], val[1], "rule"
+            return val[0], val[1], val[2]
     hit = mcc_ref.lookup(mcc)
     if hit:
         return hit[0], hit[1], "mcc"
@@ -182,7 +198,7 @@ def classify(df, use_llm=True, provider=None, model=None, progress_cb=None, use_
     "высокий" — подкатегория осталась «Разное», нужна проверка человеком.
     """
     expense_tree, income_tree = load_categories()
-    rules = build_rules(expense_tree, income_tree)
+    rules = build_rules(expense_tree, income_tree, storage.user_rules())
     df = df.copy().reset_index(drop=True)
 
     memory = storage.learned_map() if use_memory else {}

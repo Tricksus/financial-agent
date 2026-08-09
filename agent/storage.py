@@ -21,6 +21,16 @@ CREATE TABLE IF NOT EXISTS budgets (
     monthly_limit REAL NOT NULL
 );
 
+-- Правила, заведённые человеком. В отличие от памяти решений (learned), которая
+-- привязана к конкретному описанию, правило ловит фрагмент текста и потому
+-- срабатывает и на точках сети, которых в базе ещё не было.
+CREATE TABLE IF NOT EXISTS rules (
+    pattern TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    subcategory TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     dt TEXT NOT NULL,
@@ -266,6 +276,71 @@ def forget(patterns):
         conn.close()
 
 
+def user_rules():
+    """{фрагмент: (категория, подкатегория)} — правила, заведённые человеком."""
+    init_db()
+    conn = _connect()
+    try:
+        return {
+            row[0]: (row[1], row[2])
+            for row in conn.execute("SELECT pattern, category, subcategory FROM rules")
+        }
+    finally:
+        conn.close()
+
+
+def add_rule(pattern, category, subcategory):
+    """Заводит правило. Фрагмент приводим к нижнему регистру: поиск регистронезависим."""
+    pattern = " ".join(str(pattern or "").lower().replace("ё", "е").split())
+    if not pattern or not category or not subcategory:
+        return False
+    init_db()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = _connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO rules (pattern, category, subcategory, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(pattern) DO UPDATE SET
+                category = excluded.category,
+                subcategory = excluded.subcategory,
+                created_at = excluded.created_at
+            """,
+            (pattern, str(category), str(subcategory), now),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def rules_df():
+    init_db()
+    conn = _connect()
+    try:
+        return pd.read_sql_query(
+            "SELECT pattern, category, subcategory, created_at FROM rules "
+            "ORDER BY LENGTH(pattern) DESC, pattern",
+            conn,
+        )
+    finally:
+        conn.close()
+
+
+def delete_rules(patterns):
+    if not patterns:
+        return 0
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.executemany("DELETE FROM rules WHERE pattern = ?", [(p,) for p in patterns])
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def get_budgets():
     init_db()
     conn = _connect()
@@ -292,11 +367,13 @@ def set_budgets(limits):
         conn.close()
 
 
-def update_assignments(assignments):
+def update_assignments(assignments, risk=""):
     """Точечно проставляет категорию/подкатегорию по id транзакции.
 
-    assignments: {id: (category, subcategory)}. Риск снимается для тех записей,
-    у которых подкатегория перестала быть «Разное». Возвращает число обновлённых.
+    assignments: {id: (category, subcategory)}. Возвращает число обновлённых.
+    ``risk`` — метка достоверности для обновлённых записей: пусто у решений
+    человека и правил, «средний» у решений модели. Подкатегория «Разное» всегда
+    остаётся высоким риском: она означает, что операцию так и не разобрали.
     """
     if not assignments:
         return 0
@@ -305,10 +382,10 @@ def update_assignments(assignments):
         cur = conn.cursor()
         n = 0
         for rid, (cat, sub) in assignments.items():
-            risk = "высокий" if sub == "Разное" else "средний"
+            row_risk = "высокий" if sub == "Разное" else risk
             cur.execute(
                 "UPDATE transactions SET category = ?, subcategory = ?, risk = ? WHERE id = ?",
-                (str(cat), str(sub), risk, int(rid)),
+                (str(cat), str(sub), row_risk, int(rid)),
             )
             n += cur.rowcount
         conn.commit()

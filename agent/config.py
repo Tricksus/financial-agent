@@ -62,6 +62,7 @@ PROVIDER_TITLES = {
 
 SOURCE_TITLES = {
     "memory": "память",
+    "user_rule": "ваши правила",
     "rule": "правила",
     "mcc": "MCC",
     "llm": "LLM",
@@ -70,7 +71,7 @@ SOURCE_TITLES = {
 }
 
 # Порядок вывода — по возрастанию стоимости источника, от памяти к LLM.
-SOURCE_ORDER = ("memory", "rule", "mcc", "llm", "weak", "none")
+SOURCE_ORDER = ("memory", "user_rule", "rule", "mcc", "llm", "weak", "none")
 
 
 def format_sources(sources):

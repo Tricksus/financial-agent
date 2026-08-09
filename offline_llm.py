@@ -87,7 +87,8 @@ def apply(path=None):
             continue
         assignments[rid] = valid
 
-    n = storage.update_assignments(assignments)
+    # Решение модели, а не человека — помечаем средним риском, как при импорте.
+    n = storage.update_assignments(assignments, risk="средний")
     print(f"Обновлено записей: {n}")
     for item, why in rejected:
         print(f"  ⚠ отклонено ({why}): {item}")
