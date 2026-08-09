@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from datetime import datetime, timezone
 
@@ -6,6 +7,20 @@ import pandas as pd
 from .config import DB_PATH
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS learned (
+    pattern TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    subcategory TEXT NOT NULL,
+    source TEXT NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS budgets (
+    category TEXT PRIMARY KEY,
+    monthly_limit REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     dt TEXT NOT NULL,
@@ -91,7 +106,158 @@ def fetch_df():
     return df
 
 
-def apply_changes(edited):
+_NOISE = re.compile(r"[0-9]+|[*№#]+|\b(ru|rus|moscow|mow|spb)\b", re.I)
+_PUNCT = re.compile(r"[^\w\s]+", re.U)
+
+
+def normalize_key(description):
+    """Приводит описание к ключу запоминания.
+
+    Из «PYATEROCHKA 4412» и «PYATEROCHKA 8801» должен получиться один ключ,
+    иначе каждая новая точка сети считалась бы незнакомой и уезжала в LLM.
+    """
+    s = (description or "").lower().replace("ё", "е")
+    s = _NOISE.sub(" ", s)
+    s = _PUNCT.sub(" ", s)
+    return " ".join(s.split())[:120]
+
+
+def learned_map():
+    """{ключ: (категория, подкатегория)} — всё, что агент уже знает."""
+    init_db()
+    conn = _connect()
+    try:
+        return {
+            row[0]: (row[1], row[2])
+            for row in conn.execute("SELECT pattern, category, subcategory FROM learned")
+        }
+    finally:
+        conn.close()
+
+
+def learn(pattern, category, subcategory, source):
+    """Запоминает соответствие. Правка пользователя всегда важнее ответа LLM."""
+    if not pattern or not category or not subcategory:
+        return False
+    init_db()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        row = cur.execute("SELECT source FROM learned WHERE pattern = ?", (pattern,)).fetchone()
+        if row and row[0] == "user" and source != "user":
+            return False
+        cur.execute(
+            """
+            INSERT INTO learned (pattern, category, subcategory, source, hits, updated_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+            ON CONFLICT(pattern) DO UPDATE SET
+                category = excluded.category,
+                subcategory = excluded.subcategory,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """,
+            (pattern, str(category), str(subcategory), source, now),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def bump_hits(patterns):
+    """Отмечает попадания в память — видно, что именно экономит запросы."""
+    if not patterns:
+        return
+    init_db()
+    conn = _connect()
+    try:
+        conn.executemany(
+            "UPDATE learned SET hits = hits + 1 WHERE pattern = ?", [(p,) for p in patterns]
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def learned_df():
+    init_db()
+    conn = _connect()
+    try:
+        return pd.read_sql_query(
+            "SELECT pattern, category, subcategory, source, hits, updated_at "
+            "FROM learned ORDER BY hits DESC, updated_at DESC",
+            conn,
+        )
+    finally:
+        conn.close()
+
+
+def forget(patterns):
+    if not patterns:
+        return 0
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.executemany("DELETE FROM learned WHERE pattern = ?", [(p,) for p in patterns])
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def get_budgets():
+    init_db()
+    conn = _connect()
+    try:
+        return {row[0]: float(row[1]) for row in conn.execute(
+            "SELECT category, monthly_limit FROM budgets")}
+    finally:
+        conn.close()
+
+
+def set_budgets(limits):
+    """limits: {категория: лимит}. Ноль или пусто — лимит снимается."""
+    init_db()
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM budgets")
+        cur.executemany(
+            "INSERT INTO budgets (category, monthly_limit) VALUES (?, ?)",
+            [(c, float(v)) for c, v in limits.items() if v and float(v) > 0],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_assignments(assignments):
+    """Точечно проставляет категорию/подкатегорию по id транзакции.
+
+    assignments: {id: (category, subcategory)}. Риск снимается для тех записей,
+    у которых подкатегория перестала быть «Разное». Возвращает число обновлённых.
+    """
+    if not assignments:
+        return 0
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        n = 0
+        for rid, (cat, sub) in assignments.items():
+            risk = "высокий" if sub == "Разное" else "средний"
+            cur.execute(
+                "UPDATE transactions SET category = ?, subcategory = ?, risk = ? WHERE id = ?",
+                (str(cat), str(sub), risk, int(rid)),
+            )
+            n += cur.rowcount
+        conn.commit()
+        return n
+    finally:
+        conn.close()
+
+
+def apply_changes(edited, visible_ids=None):
     """Синхронизирует БД с отредактированной таблицей.
 
     Колонки edited: id, Дата, Тип, Сумма, Категория, Подкатегория, Описание.
@@ -108,6 +274,7 @@ def apply_changes(edited):
         }
         current = set(rows)
         seen = set()
+        learned = []
         added = updated = 0
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -147,6 +314,10 @@ def apply_changes(edited):
                 seen.add(rid)
                 old_cat, old_sub, old_risk = rows[rid]
                 new_risk = "" if (cat, sub) != (old_cat, old_sub) else old_risk
+                if (cat, sub) != (old_cat, old_sub):
+                    # Правка пользователя — самый точный сигнал: запоминаем,
+                    # чтобы такие же операции больше не уходили в LLM.
+                    learned.append((normalize_key(desc), cat, sub))
                 cur.execute(
                     """
                     UPDATE transactions
@@ -165,6 +336,9 @@ def apply_changes(edited):
         for rid in deleted_ids:
             cur.execute("DELETE FROM transactions WHERE id = ?", (rid,))
         conn.commit()
-        return added, updated, len(deleted_ids)
     finally:
         conn.close()
+
+    for pattern, cat, sub in learned:
+        learn(pattern, cat, sub, "user")
+    return added, updated, len(deleted_ids)

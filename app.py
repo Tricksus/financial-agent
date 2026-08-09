@@ -2,9 +2,9 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from agent import advisor, classifier, parser, storage
+from agent import advisor, classifier, insights, llm, parser, storage
 from agent.categories import load_categories
-from agent.config import DEFAULT_MODEL
+from agent.config import PROVIDER_TITLES, PROVIDERS, SOURCE_TITLES
 
 st.set_page_config(page_title="Финансовый агент", page_icon="💰", layout="wide")
 storage.init_db()
@@ -14,8 +14,36 @@ expense_cats = [c["name"] for c in expense_tree]
 income_cats = [c["name"] for c in income_tree]
 all_cats = expense_cats + [c for c in income_cats if c not in expense_cats]
 
+with st.sidebar:
+    st.subheader("⚙️ Модель")
+    _auto = llm.resolve_provider()
+    provider = st.selectbox(
+        "Провайдер",
+        PROVIDERS,
+        index=PROVIDERS.index(_auto),
+        format_func=lambda p: PROVIDER_TITLES[p],
+        help="Настройки и ключи — в файле .env, см. .env.example",
+    )
+    # При смене провайдера подставляем его модель по умолчанию: иначе поле
+    # хранило бы имя модели от предыдущего провайдера.
+    if st.session_state.get("_provider_prev") != provider:
+        st.session_state["_provider_prev"] = provider
+        st.session_state["llm_model"] = llm.default_model(provider)
+    llm_model = st.text_input("Модель", key="llm_model")
+    _problem = llm.check(provider, llm_model)
+    if _problem:
+        st.warning(f"Недоступно: {_problem}")
+    else:
+        st.success("Провайдер готов")
+    if provider != "ollama":
+        st.caption("Запросы уходят во внешний API и тарифицируются. "
+                   "Сами транзакции остаются в локальной базе — наружу "
+                   "передаётся только текст операций для классификации.")
+
 RISK_COLORS = {"высокий": "#ffd6d6", "средний": "#fff3cd"}
-RISK_ICONS = {"высокий": "🔴 высокий", "средний": "🟡 средний"}
+# Пустой риск получает собственную подпись: иначе значение "" не совпадало ни с
+# одним пунктом фильтра «Риск» и операции без риска вообще не показывались.
+RISK_ICONS = {"высокий": "🔴 высокий", "средний": "🟡 средний", "": "без риска"}
 RISK_ORDER = {"высокий": 0, "средний": 1, "": 2}
 
 
@@ -60,12 +88,12 @@ def _close_advisor():
 
 
 @st.dialog("🤖 ИИ-аналитик", width="large", on_dismiss=_close_advisor)
-def advisor_dialog(df, model_default):
+def advisor_dialog(df, provider, model):
     st.caption(
-        "Локальная LLM видит вашу статистику и отвечает на вопросы о тратах. "
+        f"Модель видит вашу статистику и отвечает на вопросы о тратах "
+        f"({PROVIDER_TITLES[provider]} · {model}). "
         "Например: «Какие статьи расходов можно оптимизировать?»"
     )
-    model = st.text_input("Модель Ollama", model_default, key="advisor_model")
 
     if "advisor_chat" not in st.session_state:
         st.session_state["advisor_chat"] = []
@@ -97,13 +125,14 @@ def advisor_dialog(df, model_default):
             try:
                 answer = st.write_stream(
                     advisor.stream_chat(st.session_state["advisor_chat"],
-                                        st.session_state["advisor_ctx"], model)
+                                        st.session_state["advisor_ctx"],
+                                        provider=provider, model=model)
                 )
             except Exception as e:
                 answer = f"Не удалось получить ответ: {e}"
                 st.error(
-                    "Ollama недоступна или модель не найдена. Проверьте `ollama list` "
-                    "и имя модели выше."
+                    f"{PROVIDER_TITLES[provider]} недоступен. Проверьте провайдера, "
+                    "имя модели и ключ в .env — настройки слева на боковой панели."
                 )
         st.session_state["advisor_chat"].append({"role": "assistant", "content": answer})
         st.rerun()
@@ -114,7 +143,9 @@ def advisor_dialog(df, model_default):
         st.rerun()
 
 
-tab_import, tab_analytics, tab_tx = st.tabs(["📥 Импорт", "📊 Аналитика", "📝 Транзакции"])
+tab_import, tab_analytics, tab_tx, tab_memory = st.tabs(
+    ["📥 Импорт", "📊 Аналитика", "📝 Транзакции", "🧠 Память"]
+)
 
 with tab_import:
     st.subheader("Загрузка выгрузки из банка")
@@ -129,13 +160,15 @@ with tab_import:
         type=["xlsx"],
         accept_multiple_files=True,
     )
-    c1, c2 = st.columns([1, 2])
-    use_llm = c1.checkbox("LLM-классификация (Ollama)", value=True)
-    model = c2.text_input("Модель", DEFAULT_MODEL)
+    use_llm = st.checkbox(
+        f"LLM-классификация — {PROVIDER_TITLES[provider]} · {llm_model}", value=True
+    )
 
     if uploaded and st.button("Обработать", type="primary"):
         frames = []
         total_added = total_skipped = 0
+        total_cost = 0.0
+        total_sources = {}
         for f in uploaded:
             with st.spinner(f"Чтение {f.name}..."):
                 tx = parser.parse_xlsx(f, f.name)
@@ -143,22 +176,30 @@ with tab_import:
                 st.warning(f"{f.name}: нет операций со статусом OK")
                 continue
             bar = st.progress(0, text=f"Классификация {f.name}...")
-            tx, llm_used = classifier.classify(
+            tx, stats = classifier.classify(
                 tx,
                 use_llm=use_llm,
-                model=model,
+                provider=provider,
+                model=llm_model,
                 progress_cb=lambda d, t: bar.progress(d / t, text=f"Классификация {f.name}: {d}/{t}"),
             )
             bar.empty()
-            if use_llm and not llm_used:
-                st.warning(f"{f.name}: Ollama недоступна — применена классификация по правилам")
+            if use_llm and not stats["llm_used"]:
+                st.warning(f"{f.name}: {stats['error']} — применена классификация по правилам")
+            elif stats["error"]:
+                st.warning(f"{f.name}: часть операций не дошла до модели ({stats['error']})")
             added, skipped = storage.insert_many(tx)
             total_added += added
             total_skipped += skipped
+            total_cost += stats["cost_usd"]
+            for k, v in stats["sources"].items():
+                total_sources[k] = total_sources.get(k, 0) + v
             frames.append(tx)
             st.success(f"{f.name}: добавлено {added}, пропущено дублей {skipped}")
         if frames:
             st.session_state["last_import"] = pd.concat(frames, ignore_index=True)
+            st.session_state["last_sources"] = total_sources
+            st.session_state["last_cost"] = total_cost
             st.success(f"Итого сохранено в базу: добавлено {total_added}, пропущено дублей {total_skipped}")
 
     last = st.session_state.get("last_import")
@@ -166,10 +207,22 @@ with tab_import:
         risk = last["risk"].fillna("") if "risk" in last.columns else pd.Series([""] * len(last))
         n_high = int((risk == "высокий").sum())
         n_mid = int((risk == "средний").sum())
-        m1, m2, m3 = st.columns(3)
+        cost = st.session_state.get("last_cost", 0.0)
+        m1, m2, m3, m4 = st.columns(4)
         m1.metric("Импортировано", len(last))
         m2.metric("🔴 Высокий риск", n_high)
         m3.metric("🟡 Средний риск", n_mid)
+        m4.metric("Стоимость запросов", f"${cost:.4f}" if cost else "$0 — без API")
+
+        srcs = st.session_state.get("last_sources", {})
+        if srcs:
+            order = ["memory", "rule", "mcc", "llm", "weak", "none"]
+            parts = [f"{SOURCE_TITLES.get(k, k)}: {srcs[k]}" for k in order if srcs.get(k)]
+            st.caption(
+                "Чем разложено — " + " · ".join(parts) +
+                ". В модель уходит только то, что не удалось определить правилами, "
+                "справочником MCC и памятью прошлых решений."
+            )
 
         risky = last[risk != ""]
         if not risky.empty:
@@ -198,7 +251,7 @@ with tab_analytics:
         st.info("База пуста — импортируйте выгрузку на вкладке «Импорт»")
     else:
         if st.session_state.get("advisor_open"):
-            advisor_dialog(df, model_default=DEFAULT_MODEL)
+            advisor_dialog(df, provider=provider, model=llm_model)
 
         df["dt"] = pd.to_datetime(df["dt"])
         df["month"] = df["dt"].dt.strftime("%Y-%m")
@@ -206,6 +259,18 @@ with tab_analytics:
 
         sel = st.multiselect("Период (месяцы)", months, default=months)
         d = df[df["month"].isin(sel)]
+
+        pairs = insights.self_transfers(df)
+        if pairs:
+            hide = st.checkbox(
+                f"Не считать переводы между своими счетами ({len(pairs)} операций)",
+                value=True,
+                help="Пара «расход и доход на одну сумму в пределах трёх дней» — "
+                     "это не заработок и не трата, а перекладывание денег. "
+                     "В итогах такие пары завышают и доходы, и расходы.",
+            )
+            if hide:
+                d = d[~d["id"].isin(pairs)]
 
         income_total = d.loc[d["type"] == "income", "amount"].sum()
         expense_total = -d.loc[d["type"] == "expense", "amount"].sum()
@@ -247,6 +312,58 @@ with tab_analytics:
             margin=dict(t=40, b=10),
         )
         st.plotly_chart(fig2, width="stretch")
+
+        with st.expander("🔁 Регулярные платежи", expanded=False):
+            rec = insights.recurring(df)
+            if rec.empty:
+                st.info(
+                    "Регулярных платежей не нашлось. Нужны минимум два списания "
+                    "в разные месяцы на близкую сумму — накопите историю за пару месяцев."
+                )
+            else:
+                st.dataframe(rec, width="stretch", hide_index=True)
+                st.metric(
+                    "Обязательная нагрузка в месяц",
+                    fmt_money(float(rec["Средняя сумма"].sum())),
+                    help="Сумма средних списаний по всем найденным регулярным платежам.",
+                )
+
+        with st.expander("🎯 Бюджеты по категориям", expanded=False):
+            limits = storage.get_budgets()
+            target_month = st.selectbox("Месяц", months, index=len(months) - 1, key="budget_month")
+            editor = pd.DataFrame(
+                {"Категория": expense_cats,
+                 "Лимит в месяц": [float(limits.get(c, 0.0)) for c in expense_cats]}
+            )
+            edited_limits = st.data_editor(
+                editor,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Категория": st.column_config.TextColumn("Категория", disabled=True),
+                    "Лимит в месяц": st.column_config.NumberColumn(
+                        "Лимит в месяц", min_value=0.0, format="%.0f",
+                        help="0 — лимит не задан",
+                    ),
+                },
+                key="budget_editor",
+            )
+            if st.button("Сохранить лимиты"):
+                storage.set_budgets(dict(zip(edited_limits["Категория"], edited_limits["Лимит в месяц"])))
+                st.success("Лимиты сохранены")
+                st.rerun()
+
+            status = insights.budget_status(df, limits, target_month)
+            if status.empty:
+                st.info("Лимиты не заданы — проставьте их в таблице выше и сохраните.")
+            else:
+                for row in status.itertuples():
+                    icon = {"превышен": "🔴", "на грани": "🟡", "в норме": "🟢"}[row.Статус]
+                    st.progress(
+                        min(row.Доля, 1.0),
+                        text=f"{icon} {row.Категория}: {fmt_money(row.Потрачено)} "
+                             f"из {fmt_money(row.Лимит)} ({row.Доля:.0%})",
+                    )
 
 with tab_tx:
     df = storage.fetch_df()
@@ -350,3 +467,53 @@ with tab_tx:
             else:
                 st.success(f"Добавлено: {added}, обновлено: {updated}, удалено: {deleted}")
                 st.rerun()
+
+with tab_memory:
+    st.subheader("Что агент уже знает")
+    st.caption(
+        "Сюда попадают решения LLM и ваши правки на вкладке «Транзакции». "
+        "Знакомая операция в следующем импорте раскладывается из памяти — "
+        "без запроса к модели и без оплаты. Правка человека всегда важнее ответа модели."
+    )
+    mem = storage.learned_df()
+    if mem.empty:
+        st.info(
+            "Память пуста. Она наполнится сама: после первого импорта с LLM и после "
+            "ваших правок категорий на вкладке «Транзакции»."
+        )
+    else:
+        by_user = int((mem["source"] == "user").sum())
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Записей в памяти", len(mem))
+        m2.metric("Из них ваших правок", by_user)
+        m3.metric("Сэкономлено запросов", int(mem["hits"].sum()))
+
+        view = pd.DataFrame(
+            {
+                "Ключ": mem["pattern"],
+                "Категория": mem["category"],
+                "Подкатегория": mem["subcategory"],
+                "Источник": mem["source"].map({"user": "👤 правка", "llm": "🤖 модель"}),
+                "Попаданий": mem["hits"],
+                "Удалить": False,
+            }
+        )
+        edited_mem = st.data_editor(
+            view,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Ключ": st.column_config.TextColumn("Ключ", disabled=True, width="large"),
+                "Категория": st.column_config.TextColumn("Категория", disabled=True),
+                "Подкатегория": st.column_config.TextColumn("Подкатегория", disabled=True),
+                "Источник": st.column_config.TextColumn("Источник", disabled=True),
+                "Попаданий": st.column_config.NumberColumn("Попаданий", disabled=True),
+                "Удалить": st.column_config.CheckboxColumn("Удалить"),
+            },
+            key="memory_editor",
+        )
+        to_forget = edited_mem.loc[edited_mem["Удалить"], "Ключ"].tolist()
+        if st.button("Забыть отмеченное", disabled=not to_forget):
+            storage.forget(to_forget)
+            st.success(f"Удалено записей: {len(to_forget)}")
+            st.rerun()

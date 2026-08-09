@@ -1,4 +1,10 @@
 .venv
 data/
 backup/
+input/
 .idea
+.env
+__pycache__/
+*.pyc
+.claude/*
+!.claude/launch.json

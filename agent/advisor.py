@@ -1,6 +1,6 @@
 import pandas as pd
 
-from .config import DEFAULT_MODEL, OLLAMA_HOST
+from . import llm
 
 SYSTEM_TEMPLATE = """Ты — личный финансовый аналитик. Ниже — реальные данные о доходах
 и расходах пользователя (категоризированные банковские операции).
@@ -61,21 +61,7 @@ def build_context(df):
     return "\n".join(lines)
 
 
-def stream_chat(history, context, model=DEFAULT_MODEL):
-    """Стримит ответ локальной LLM по истории диалога."""
-    from ollama import Client
-
-    client = Client(host=OLLAMA_HOST, timeout=600)
-    messages = [{"role": "system", "content": SYSTEM_TEMPLATE.format(context=context)}]
-    messages += [{"role": m["role"], "content": m["content"]} for m in history[-MAX_HISTORY:]]
-    try:
-        stream = client.chat(model=model, messages=messages, stream=True,
-                             think=False, options={"temperature": 0.4})
-    except TypeError:
-        stream = client.chat(model=model, messages=messages, stream=True,
-                             options={"temperature": 0.4})
-    for chunk in stream:
-        msg = chunk["message"]
-        delta = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
-        if delta:
-            yield delta
+def stream_chat(history, context, provider=None, model=None):
+    """Стримит ответ выбранного провайдера LLM по истории диалога."""
+    system = SYSTEM_TEMPLATE.format(context=context)
+    yield from llm.chat_stream(system, history[-MAX_HISTORY:], provider=provider, model=model)

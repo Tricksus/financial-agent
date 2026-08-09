@@ -1,8 +1,8 @@
 import json
-import re
 
+from . import llm, mcc as mcc_ref, storage
 from .categories import load_categories, tree_lines, validate_assignment
-from .config import BATCH_SIZE, DEFAULT_MODEL, OLLAMA_HOST
+from .config import BATCH_SIZE
 
 EXTRA_SYNONYMS = {
     "ozon": ("Маркетплейсы", "Ozon.ru"),
@@ -66,6 +66,27 @@ EXTRA_SYNONYMS = {
     "алкоголь": ("Вредности", "Алкоголь"),
     "вино": ("Вредности", "Алкоголь"),
     "пиво": ("Вредности", "Алкоголь"),
+    # Банки часто отдают названия торговых точек латиницей — без этих ключей
+    # знакомые магазины не ловились правилами и уходили в LLM за деньги.
+    "magnit": ("Продукты", "Магнит"),
+    "pyaterochka": ("Продукты", "Пятерочка"),
+    "perekrestok": ("Продукты", "Перекресток"),
+    "chizhik": ("Продукты", "Чижик"),
+    "lukoil": ("Транспорт", "Бензин"),
+    "gazpromneft": ("Транспорт", "Бензин"),
+    "rosneft": ("Транспорт", "Бензин"),
+    "tatneft": ("Транспорт", "Бензин"),
+    "azs": ("Транспорт", "Бензин"),
+    "yandex.taxi": ("Транспорт", "Яндекс Такси"),
+    "yandex taxi": ("Транспорт", "Яндекс Такси"),
+    "citilink": ("Крупное_Разное", "DNS"),
+    "apteka": ("Здоровье_Спорт", "Таблетки"),
+    "pharmacy": ("Здоровье_Спорт", "Таблетки"),
+    "vkusvill": ("Продукты", "Разное"),
+    "supermarket": ("Продукты", "Разное"),
+    "restaurant": ("Рестораны и доставка", "Ресторан"),
+    "coffee": ("Рестораны и доставка", "Ресторан"),
+    "kofe": ("Рестораны и доставка", "Ресторан"),
 }
 
 SYSTEM_PROMPT = (
@@ -74,10 +95,18 @@ SYSTEM_PROMPT = (
 )
 
 
+# Подкатегории-заглушки: как ключ правила бесполезны и опасны — они есть почти
+# в каждой категории, а банк ставит «Разное» в собственную колонку категории,
+# из-за чего любая такая операция уезжала в последнюю категорию справочника.
+GENERIC_SUBS = {"разное", "прочее", "другое"}
+
+
 def build_rules(expense_tree, income_tree):
     strong, weak = {}, {}
     for cat in expense_tree:
         for sub in cat.get("subcategories", []):
+            if sub.lower() in GENERIC_SUBS:
+                continue
             strong[sub.lower()] = (cat["name"], sub)
     for key, val in EXTRA_SYNONYMS.items():
         (weak if val[1] == "Разное" else strong)[key] = val
@@ -86,46 +115,37 @@ def build_rules(expense_tree, income_tree):
     return strong, weak
 
 
-def rule_classify(description, bank_category, amount, rules):
+def rule_classify(description, bank_category, amount, rules, mcc=""):
+    """Возвращает (категория, подкатегория, источник).
+
+    Источник: rule — точное текстовое правило; mcc — код типа торговой точки;
+    weak — расплывчатое совпадение; none — не определено. В LLM уходят только
+    weak и none: там, где сработал MCC, модель не добавит знания.
+    """
     text = f"{description} {bank_category}".lower().replace("ё", "е")
     if amount > 0:
         if "зарплат" in text:
-            return "Доходы", "Зарплата"
+            return "Доходы", "Зарплата", "rule"
         if "кэшбэк" in text or "кешбек" in text:
-            return "Доходы", "Кэшбэк"
+            return "Доходы", "Кэшбэк", "rule"
         if "процент" in text:
-            return "Доходы", "Проценты"
-        return "Доходы", "Переводы" if "перевод" in text else "Разное"
+            return "Доходы", "Проценты", "rule"
+        if "перевод" in text:
+            return "Доходы", "Переводы", "rule"
+        return "Доходы", "Разное", "none"
     strong, weak = rules
     for key, val in strong.items():
         if key in text:
-            return val
+            return val[0], val[1], "rule"
+    hit = mcc_ref.lookup(mcc)
+    if hit:
+        return hit[0], hit[1], "mcc"
     for key, val in weak.items():
         if key in text:
-            return val
+            return val[0], val[1], "weak"
     if "перевод" in text:
-        return "Переводы", "Разное"
-    return "Крупное_Разное", "Разное"
-
-
-def _client():
-    try:
-        from ollama import Client
-
-        c = Client(host=OLLAMA_HOST, timeout=300)
-        c.list()
-        return c
-    except Exception:
-        return None
-
-
-def _extract_json(text):
-    text = (text or "").strip()
-    text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError("нет JSON в ответе модели")
-    return json.loads(m.group(0))
+        return "Переводы", "Разное", "weak"
+    return "Крупное_Разное", "Разное", "none"
 
 
 def _user_prompt(batch, expense_tree, income_tree):
@@ -140,7 +160,6 @@ def _user_prompt(batch, expense_tree, income_tree):
         for t in batch
     ]
     return (
-        "/no_think\n"
         "Справочник категорий расходов:\n" + tree_lines(expense_tree) + "\n\n"
         "Справочник категорий доходов:\n" + tree_lines(income_tree) + "\n\n"
         "Правила:\n"
@@ -152,50 +171,96 @@ def _user_prompt(batch, expense_tree, income_tree):
     )
 
 
-def classify(df, use_llm=True, model=DEFAULT_MODEL, progress_cb=None):
-    """Классифицирует транзакции: сначала правила, затем (опционально) LLM.
+def classify(df, use_llm=True, provider=None, model=None, progress_cb=None, use_memory=True):
+    """Классифицирует транзакции по каскаду: память → правила → MCC → LLM.
 
-    Возвращает (df с колонками category/subcategory/risk, использовалась ли LLM).
-    risk: "" — правило дало точную подкатегорию; "средний" — определила LLM;
-    "высокий" — осталась подкатегория "Разное" (нужна проверка).
+    Возвращает (df с колонками category/subcategory/risk, статистика).
+    Статистика: llm_used, error, sources (сколько операций дал каждый источник),
+    usage (токены) и cost_usd.
+
+    risk: "" — определено детерминированно; "средний" — решение LLM;
+    "высокий" — подкатегория осталась «Разное», нужна проверка человеком.
     """
     expense_tree, income_tree = load_categories()
     rules = build_rules(expense_tree, income_tree)
     df = df.copy().reset_index(drop=True)
 
-    pairs = [rule_classify(r.description, r.bank_category, r.amount, rules) for r in df.itertuples()]
-    df["category"] = [p[0] for p in pairs]
-    df["subcategory"] = [p[1] for p in pairs]
-    uncertain_set = {i for i, p in enumerate(pairs) if p[1] == "Разное"}
+    memory = storage.learned_map() if use_memory else {}
+    keys = [storage.normalize_key(d) for d in df["description"]]
 
-    def _apply_risk(frame):
+    triples, hit_keys = [], []
+    for i, r in enumerate(df.itertuples()):
+        remembered = memory.get(keys[i])
+        if remembered:
+            triples.append((remembered[0], remembered[1], "memory"))
+            hit_keys.append(keys[i])
+        else:
+            triples.append(rule_classify(r.description, r.bank_category, r.amount, rules, r.mcc))
+    if hit_keys:
+        storage.bump_hits(hit_keys)
+
+    df["category"] = [t[0] for t in triples]
+    df["subcategory"] = [t[1] for t in triples]
+    sources = [t[2] for t in triples]
+    # В LLM идёт то, что не определено, и то, где MCC дал только категорию:
+    # там модель ещё может уточнить подкатегорию. Точные попадания MCC
+    # («Бензин», «Врачи») в модель не отправляем — она не добавит знания.
+    uncertain_set = {
+        i for i, t in enumerate(triples)
+        if t[2] in ("weak", "none") or (t[2] == "mcc" and t[1] == "Разное")
+    }
+
+    stats = {
+        "llm_used": False,
+        "error": None,
+        "sources": {},
+        "usage": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0},
+        "cost_usd": 0.0,
+    }
+
+    def _finish(frame):
         risks = []
         for i, r in frame.iterrows():
             if r.subcategory == "Разное":
                 risks.append("высокий")
-            elif i in uncertain_set:
+            elif sources[i] == "llm":
                 risks.append("средний")
             else:
                 risks.append("")
         frame["risk"] = risks
-        return frame
+        frame["source"] = sources
+        counts = {}
+        for s in sources:
+            counts[s] = counts.get(s, 0) + 1
+        stats["sources"] = counts
+        return frame, stats
 
-    client = _client() if use_llm else None
-    if client is None:
+    if not use_llm:
         if progress_cb:
             progress_cb(len(df), len(df))
-        return _apply_risk(df), False
+        return _finish(df)
+
+    provider = llm.resolve_provider(provider)
+    model = model or llm.default_model(provider)
+    problem = llm.check(provider, model)
+    if problem:
+        stats["error"] = problem
+        if progress_cb:
+            progress_cb(len(df), len(df))
+        return _finish(df)
 
     tree_map = {"income": income_tree, "expense": expense_tree}
     total = len(df)
+    stats["llm_used"] = True
 
     uncertain = sorted(uncertain_set)
     if not uncertain:
         if progress_cb:
             progress_cb(total, total)
-        return _apply_risk(df), True
+        return _finish(df)
 
     done = total - len(uncertain)
+    error = None
     if progress_cb:
         progress_cb(done, total)
     for start in range(0, len(uncertain), BATCH_SIZE):
@@ -212,16 +277,16 @@ def classify(df, use_llm=True, model=DEFAULT_MODEL, progress_cb=None):
             for i, r in batch_df.iterrows()
         ]
         try:
-            resp = client.chat(
+            data, usage = llm.chat_json(
+                SYSTEM_PROMPT,
+                _user_prompt(batch, expense_tree, income_tree),
+                provider=provider,
                 model=model,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": _user_prompt(batch, expense_tree, income_tree)},
-                ],
-                format="json",
-                options={"temperature": 0.1},
+                schema=llm.CLASSIFY_SCHEMA,
             )
-            data = _extract_json(resp["message"]["content"])
+            for k in stats["usage"]:
+                stats["usage"][k] += usage.get(k, 0)
+            stats["cost_usd"] += llm.cost_usd(model, usage)
             by_id = {}
             for item in data.get("results", []):
                 try:
@@ -237,9 +302,18 @@ def classify(df, use_llm=True, model=DEFAULT_MODEL, progress_cb=None):
                 )
                 if valid:
                     df.loc[i, ["category", "subcategory"]] = valid
-        except Exception:
-            pass
+                    sources[i] = "llm"
+                    if use_memory and valid[1] != "Разное":
+                        # Запоминаем, чтобы такая же операция в следующем месяце
+                        # разложилась бесплатно.
+                        storage.learn(keys[i], valid[0], valid[1], "llm")
+        except Exception as e:
+            # Батч не удался — операции остаются на правилах; ошибку показываем
+            # пользователю, чтобы молчаливый сбой платного API не остался незамеченным.
+            if error is None:
+                error = str(e)
         done += len(batch_df)
         if progress_cb:
             progress_cb(done, total)
-    return _apply_risk(df), True
+    stats["error"] = error
+    return _finish(df)
