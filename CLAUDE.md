@@ -2,7 +2,9 @@
 
 Streamlit-приложение учёта личных финансов: импорт банковской выгрузки (xlsx),
 автоклассификация по справочнику `categories.yaml`, аналитика и чат с ИИ-аналитиком.
-Репозиторий: https://gitlab.com/ars_p/finance_agent (ветка `master`).
+Репозитории (ветка `master`): публичный на GitHub —
+https://github.com/Tricksus/financial-agent (remote `github`), и исходный
+на GitLab — https://gitlab.com/ars_p/finance_agent (remote `origin`).
 
 Пользовательская документация — в [README.md](README.md). Здесь только то, что
 нужно знать при работе с кодом.
